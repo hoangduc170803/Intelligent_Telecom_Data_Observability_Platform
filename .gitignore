@@ -43,6 +43,7 @@ docs/
 # ── Claude / AI agents ───────────────────────────
 .agents/
 .claude/
+skills-lock.json
 
 # ── OS ───────────────────────────────────────────
 .DS_Store

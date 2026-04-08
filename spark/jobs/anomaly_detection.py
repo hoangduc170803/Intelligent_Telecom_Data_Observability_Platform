@@ -39,8 +39,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--contamination",
         type=float,
-        default=0.05,
-        help="Expected fraction of anomalies (default: 5%%)",
+        default=0.02,
+        help="Expected fraction of anomalies (default: 2%%)",
     )
     return parser.parse_args()
 
@@ -91,6 +91,7 @@ def detect_anomalies(pdf: pd.DataFrame, contamination: float) -> pd.DataFrame:
 
 def write_to_minio(labeled_pdf: pd.DataFrame, date: str) -> None:
     """Write labeled pandas DataFrame to MinIO as Parquet via boto3+pyarrow.
+
 
     Bypasses Spark workers entirely — no Python version mismatch possible.
     """

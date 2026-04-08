@@ -65,7 +65,7 @@ def ensure_collection(qdrant: QdrantClient) -> None:
 
 def fetch_anomaly_summaries(client: Client, date: str = None) -> list[dict]:
     """Query cdr_daily_summary for days/squares with anomalies."""
-    where = "WHERE anomaly_hours > 0"
+    where = "WHERE anomaly_hours >= 3"  # >=3h/day = genuinely anomalous (with contamination=0.02)
     if date:
         where += f" AND event_date = '{date}'"
 
