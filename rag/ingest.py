@@ -13,7 +13,9 @@ Usage:
 
 import argparse
 import hashlib
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from clickhouse_driver import Client
@@ -65,7 +67,7 @@ def ensure_collection(qdrant: QdrantClient) -> None:
 
 def fetch_anomaly_summaries(client: Client, date: str = None) -> list[dict]:
     """Query cdr_daily_summary for days/squares with anomalies."""
-    where = "WHERE anomaly_hours >= 3"  # >=3h/day = genuinely anomalous (with contamination=0.02)
+    where = "WHERE anomaly_hours >= 6"  # >=6h/day = significant anomaly
     if date:
         where += f" AND event_date = '{date}'"
 
@@ -131,7 +133,30 @@ def make_point_id(event_date: str, square_id: int) -> int:
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16)
 
 
-def ingest(date: str = None) -> None:
+CHECKPOINT_FILE = ".rag_ingest_checkpoint.json"
+
+
+def load_checkpoint() -> set:
+    """Load set of already-processed 'date_squareid' keys."""
+    if os.path.exists(CHECKPOINT_FILE):
+        with open(CHECKPOINT_FILE) as f:
+            return set(json.load(f))
+    return set()
+
+
+def save_checkpoint(done: set) -> None:
+    with open(CHECKPOINT_FILE, "w") as f:
+        json.dump(list(done), f)
+
+
+def embed_row(row: dict) -> tuple[dict, list[float]]:
+    """Embed a single row — used by ThreadPoolExecutor."""
+    text = build_summary_text(row)
+    vector = embed_text(text)
+    return row, vector
+
+
+def ingest(date: str = None, workers: int = 4) -> None:
     ch = get_clickhouse_client()
     qdrant = get_qdrant_client()
 
@@ -142,37 +167,62 @@ def ingest(date: str = None) -> None:
     rows = fetch_anomaly_summaries(ch, date)
     print(f"Found {len(rows):,} anomalous square-days to ingest")
 
-    points = []
-    for i, row in enumerate(rows):
-        text = build_summary_text(row)
-        vector = embed_text(text)
-        point_id = make_point_id(row["event_date"], row["square_id"])
+    done = load_checkpoint()
+    pending = [r for r in rows if f"{r['event_date']}_{r['square_id']}" not in done]
+    if len(done):
+        print(f"Resuming from checkpoint — skipping {len(done):,} already processed")
+    print(f"Embedding {len(pending):,} records with {workers} parallel workers...")
 
-        points.append(PointStruct(
-            id=point_id,
-            vector=vector,
-            payload={
-                "event_date": row["event_date"],
-                "square_id": row["square_id"],
-                "anomaly_hours": row["anomaly_hours"],
-                "max_anomaly_score": row["max_anomaly_score"],
-                "total_internet": row["total_internet"],
-                "summary_text": text,
-            },
-        ))
+    BATCH_SIZE = 50
+    batch = []
 
-        if (i + 1) % 50 == 0:
-            print(f"  Embedded {i + 1}/{len(rows)}...")
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(embed_row, row): row for row in pending}
+            for future in as_completed(futures):
+                row, vector = future.result()
+                key = f"{row['event_date']}_{row['square_id']}"
+                point_id = make_point_id(row["event_date"], row["square_id"])
+                text = build_summary_text(row)
 
-    # Upsert theo batch 100
-    BATCH_SIZE = 100
-    for i in range(0, len(points), BATCH_SIZE):
-        qdrant.upsert(
-            collection_name=QDRANT_COLLECTION,
-            points=points[i : i + BATCH_SIZE],
-        )
+                batch.append(PointStruct(
+                    id=point_id,
+                    vector=vector,
+                    payload={
+                        "event_date": row["event_date"],
+                        "square_id": row["square_id"],
+                        "anomaly_hours": row["anomaly_hours"],
+                        "max_anomaly_score": row["max_anomaly_score"],
+                        "total_internet": row["total_internet"],
+                        "summary_text": text,
+                    },
+                ))
+                done.add(key)
 
-    print(f"Upserted {len(points):,} vectors into Qdrant collection '{QDRANT_COLLECTION}'")
+                if len(batch) >= BATCH_SIZE:
+                    qdrant.upsert(collection_name=QDRANT_COLLECTION, points=batch)
+                    save_checkpoint(done)
+                    print(f"  Upserted {len(done):,}/{len(rows):,}...")
+                    batch = []
+
+        # Flush remaining
+        if batch:
+            qdrant.upsert(collection_name=QDRANT_COLLECTION, points=batch)
+            save_checkpoint(done)
+
+    except KeyboardInterrupt:
+        print(f"\nInterrupted. Saving checkpoint ({len(done):,} processed)...")
+        if batch:
+            qdrant.upsert(collection_name=QDRANT_COLLECTION, points=batch)
+        save_checkpoint(done)
+        print("Checkpoint saved. Run again to resume.")
+        return
+
+    # Clean up checkpoint on successful completion
+    if os.path.exists(CHECKPOINT_FILE):
+        os.remove(CHECKPOINT_FILE)
+
+    print(f"Done. Upserted {len(done):,} vectors into Qdrant collection '{QDRANT_COLLECTION}'")
 
 
 def main():
@@ -180,9 +230,10 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--date", help="Ingest specific date YYYY-MM-DD")
     group.add_argument("--all", action="store_true", help="Ingest all dates")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel embedding workers (default: 4)")
     args = parser.parse_args()
 
-    ingest(date=args.date if not args.all else None)
+    ingest(date=args.date if not args.all else None, workers=args.workers)
 
 
 if __name__ == "__main__":
